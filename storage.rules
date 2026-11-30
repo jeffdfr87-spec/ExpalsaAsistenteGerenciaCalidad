@@ -1,0 +1,180 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function controlAccessPath(uid) {
+      return /databases/(default)/documents/control_operaciones_accesos/$(uid);
+    }
+
+    function controlRoleValue(uid, system, path) {
+      let grant = firestore.get(path).data;
+      let roles = grant.get('roles', {});
+      let role = roles is map ? roles.get(system, 'sin_acceso') : 'sin_acceso';
+      let grantEmail = grant.get('email', '');
+      let authEmail = request.auth.token.email;
+      return grant.get('uid', '') == uid && request.auth.token.email_verified == true
+        && grantEmail is string && authEmail is string
+        && grantEmail.lower() == authEmail.lower()
+        && role in ['sin_acceso','consulta','operador','administrador'] ? role : 'sin_acceso';
+    }
+
+    function controlRole(uid, system) {
+      let path = controlAccessPath(uid);
+      return signedIn() && firestore.exists(path)
+        ? controlRoleValue(uid, system, path)
+        : 'sin_acceso';
+    }
+
+    function roleIn(uid, system, roles) {
+      return controlRole(uid, system) in roles;
+    }
+
+    function expalsaStorageAdmin() {
+      return signedIn()
+        && request.auth.token.email == 'jefferson@expalsaevaluations.com'
+        && firestore.exists(/databases/(default)/documents/expalsa_calidad_config/administrador)
+        && firestore.get(/databases/(default)/documents/expalsa_calidad_config/administrador).data.uid == request.auth.uid
+        && firestore.get(/databases/(default)/documents/expalsa_calidad_config/administrador).data.email == request.auth.token.email;
+    }
+
+    function evaluationStorageAdmin() {
+      return roleIn(request.auth.uid, 'evaluaciones', ['administrador']);
+    }
+
+    function expalsaStorageActive(uid) {
+      let path = /databases/(default)/documents/expalsa_calidad_accesos/$(uid);
+      return firestore.exists(path)
+        && firestore.get(path).data.active == true
+        && firestore.get(path).data.get('deleted', false) != true;
+    }
+
+    function expalsaStorageIdentityActive(uid) {
+      return expalsaStorageActive(uid)
+        && firestore.get(/databases/(default)/documents/expalsa_calidad_accesos/$(uid)).data.email == request.auth.token.email;
+    }
+
+    function expalsaStorageInspector(uid) {
+      return signedIn() && request.auth.uid == uid && expalsaStorageIdentityActive(uid)
+        && (roleIn(uid, 'evaluaciones', ['consulta','operador','administrador'])
+          || roleIn(uid, 'capacitacion', ['consulta','operador','administrador'])
+          || roleIn(uid, 'analisis_sabor', ['consulta','operador','administrador'])
+          || roleIn(uid, 'inspecciones', ['consulta','operador','administrador']));
+    }
+
+    function expalsaStoragePhotoValid() {
+      return signedIn() && request.resource != null
+        && request.resource.size > 0 && request.resource.size <= 1500000
+        && request.resource.contentType == 'image/jpeg'
+        && request.resource.metadata.method in ['camera', 'gallery']
+        && request.resource.metadata.uploadedBy == request.auth.uid;
+    }
+
+    match /expalsa_calidad_fotos/{uid}/perfil.jpg {
+      allow get: if expalsaStorageAdmin() || evaluationStorageAdmin() || expalsaStorageInspector(uid);
+      allow list: if false;
+      allow create, update: if expalsaStoragePhotoValid() && (
+        (expalsaStorageInspector(uid)
+          && roleIn(uid, 'evaluaciones', ['operador','administrador'])
+          && request.resource.metadata.method == 'camera')
+        || ((expalsaStorageAdmin() || evaluationStorageAdmin()) && expalsaStorageActive(uid)
+          && request.resource.metadata.method == 'gallery'));
+      allow delete: if false;
+    }
+
+    match /expalsa_capacitacion_privada_2026/{pdfFile} {
+      allow get: if expalsaStorageAdmin()
+        && pdfFile in ['PLAN_CAPACITACION.pdf', 'DIA_01.pdf', 'DIA_02.pdf', 'DIA_03.pdf', 'DIA_04.pdf', 'DIA_05.pdf', 'DIA_06.pdf', 'DIA_07.pdf', 'DIA_08.pdf', 'DIA_09.pdf', 'DIA_10.pdf'];
+      allow list: if false;
+      allow create, update, delete: if false;
+    }
+
+    function inspectionStorageAccountAllowed() {
+      return signedIn() && request.auth.token.email is string
+        && (request.auth.token.email.lower() == 'jefferson@expalsaevaluations.com'
+          || (request.auth.token.email.lower() in [
+              'luisc@expalsainspecciones.com',
+              'luisd@expalsainspecciones.com',
+              'gabriela@expalsainspecciones.com',
+              'anthony@expalsainspecciones.com',
+              'michelle@expalsainspecciones.com',
+              'leonor@expalsainspecciones.com',
+              'karina@expalsaevaluations.com',
+              'jefferson@expalsaevaluations.com'
+            ] || inspectionStorageGrantAllowed(request.auth.token.email.lower())));
+    }
+
+    function inspectionStorageGrantAllowed(email) {
+      let path = /databases/(default)/documents/expalsa_calidad_inspecciones_accesos/$(email);
+      return firestore.exists(path)
+        && firestore.get(path).data.email == email
+        && firestore.get(path).data.active == true
+        && firestore.get(path).data.role == 'operador';
+    }
+
+    function inspectionStorageReader() {
+      return inspectionStorageAccountAllowed();
+    }
+
+    function inspectionStorageOperator(uid) {
+      return inspectionStorageAccountAllowed() && request.auth.uid == uid;
+    }
+
+    function inspectionStorageAdmin() {
+      let path = /databases/(default)/documents/expalsa_calidad_accesos/$(request.auth.uid);
+      return signedIn() && request.auth.token.email is string
+        && (request.auth.token.email.lower() == 'jefferson@expalsaevaluations.com'
+          || (inspectionStorageAccountAllowed() && (expalsaStorageAdmin()
+            || (request.auth.token.email.lower() == 'karina@expalsaevaluations.com'
+              && firestore.exists(path) && firestore.get(path).data.active == true
+              && firestore.get(path).data.get('deleted', false) != true
+              && firestore.get(path).data.email.lower() == request.auth.token.email.lower()))));
+    }
+
+    function validInspectionPhoto(inspectionId, photoFile) {
+      return inspectionId.size() == 20 && inspectionId.matches('^[A-Za-z0-9]+')
+        && photoFile.size() == 40 && photoFile.matches('^[A-Fa-f0-9-]{36}[.]jpg')
+        && request.resource != null && request.resource.size > 0 && request.resource.size <= 1450000
+        && request.resource.contentType == 'image/jpeg'
+        && request.resource.metadata.uploadedBy == request.auth.uid
+        && request.resource.metadata.origin in ['camera','gallery'];
+    }
+
+    match /expalsa_inspecciones/{uid}/{inspectionId}/{photoFile} {
+      allow get: if expalsaStorageAdmin() || inspectionStorageReader();
+      allow list: if false;
+      allow create, update: if request.auth != null && request.auth.uid == uid
+        && (expalsaStorageAdmin() || inspectionStorageOperator(uid))
+        && validInspectionPhoto(inspectionId, photoFile);
+      allow delete: if inspectionStorageAdmin() || inspectionStorageOperator(uid);
+    }
+
+    match /inspecciones/{empresaId}/{uid}/{inspectionId}/{photoFile} {
+      allow get: if empresaId in ['expalsa','latamfoods']
+        && (expalsaStorageAdmin() || inspectionStorageReader());
+      allow list: if false;
+      allow create, update: if empresaId in ['expalsa','latamfoods']
+        && request.auth != null && request.auth.uid == uid
+        && (expalsaStorageAdmin() || inspectionStorageOperator(uid))
+        && validInspectionPhoto(inspectionId, photoFile)
+        && request.resource.metadata.companyId == empresaId;
+      allow delete: if empresaId in ['expalsa','latamfoods']
+        && (inspectionStorageAdmin() || inspectionStorageOperator(uid));
+    }
+
+    match /expalsa_inspecciones_perfiles/{uid}/{photoFile} {
+      allow get: if inspectionStorageReader();
+      allow list: if false;
+      allow create, update: if inspectionStorageOperator(uid)
+          && photoFile.matches('^[0-9]+[.]jpg$')
+        && request.resource != null && request.resource.size > 0 && request.resource.size <= 1500000
+        && request.resource.contentType == 'image/jpeg'
+        && request.resource.metadata.method in ['camera','gallery']
+        && request.resource.metadata.uploadedBy == uid;
+      allow delete: if inspectionStorageOperator(uid);
+    }
+  }
+}
